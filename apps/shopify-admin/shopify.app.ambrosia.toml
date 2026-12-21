@@ -66,3 +66,6 @@ type = "json"
 name = "Skio shipping tiers"
 description = "Per-cycle Skio shipping override configuration managed by Promo Engine."
 access.admin = "merchant_read_write"
+
+[network_access]
+allowed_sources = [ "https://freebies-app-shopify-admin.vercel.app" ]
