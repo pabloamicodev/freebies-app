@@ -74,9 +74,9 @@ pub struct FunctionOutput {
 #[serde(rename_all = "camelCase")]
 pub struct CartOperation {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expand: Option<ExpandOperation>,
+    pub line_expand: Option<ExpandOperation>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub update: Option<UpdateOperation>,
+    pub line_update: Option<UpdateOperation>,
 }
 
 #[derive(Debug, Serialize)]
@@ -84,8 +84,6 @@ pub struct CartOperation {
 pub struct ExpandOperation {
     pub cart_line_id: String,
     pub expanded_cart_items: Vec<ExpandedItem>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub price: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,8 +95,6 @@ pub struct ExpandOperation {
 pub struct ExpandedItem {
     pub merchandise_id: String,
     pub quantity: i32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub price: Option<serde_json::Value>,
     /// Set when invalid components were dropped from this bundle: stamps `_promo_engine_bundle_partial`.
     #[serde(skip)]
     pub partial_bundle: bool,
@@ -132,8 +128,6 @@ pub struct UpdateOperation {
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<Image>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub price: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -158,11 +152,11 @@ impl ShopifySerialize for CartOperation {
     fn serialize(&self, context: &mut Context) -> Result<(), wasm_api::write::Error> {
         context.write_object(
             |context| {
-                if let Some(expand) = &self.expand {
-                    context.write_utf8_str("expand")?;
+                if let Some(expand) = &self.line_expand {
+                    context.write_utf8_str("lineExpand")?;
                     ShopifySerialize::serialize(expand, context)
-                } else if let Some(update) = &self.update {
-                    context.write_utf8_str("update")?;
+                } else if let Some(update) = &self.line_update {
+                    context.write_utf8_str("lineUpdate")?;
                     ShopifySerialize::serialize(update, context)
                 } else {
                     unreachable!("cart operation must contain exactly one action")
@@ -181,14 +175,9 @@ impl ShopifySerialize for ExpandOperation {
                 ShopifySerialize::serialize(&self.cart_line_id, context)?;
                 context.write_utf8_str("expandedCartItems")?;
                 ShopifySerialize::serialize(&self.expanded_cart_items, context)?;
-                context.write_utf8_str("price")?;
-                context.write_null()?;
-                context.write_utf8_str("title")?;
-                ShopifySerialize::serialize(&self.title, context)?;
-                context.write_utf8_str("image")?;
-                ShopifySerialize::serialize(&self.image, context)
+                write_optional_presentation(context, &self.title, &self.image)
             },
-            5,
+            2 + presentation_len(&self.title, &self.image),
         )
     }
 }
@@ -201,8 +190,6 @@ impl ShopifySerialize for ExpandedItem {
                 ShopifySerialize::serialize(&self.merchandise_id, context)?;
                 context.write_utf8_str("quantity")?;
                 ShopifySerialize::serialize(&self.quantity, context)?;
-                context.write_utf8_str("price")?;
-                context.write_null()?;
                 if self.partial_bundle {
                     context.write_utf8_str("attributes")?;
                     ShopifySerialize::serialize(
@@ -212,7 +199,7 @@ impl ShopifySerialize for ExpandedItem {
                 }
                 Ok(())
             },
-            if self.partial_bundle { 4 } else { 3 },
+            if self.partial_bundle { 3 } else { 2 },
         )
     }
 }
@@ -223,16 +210,32 @@ impl ShopifySerialize for UpdateOperation {
             |context| {
                 context.write_utf8_str("cartLineId")?;
                 ShopifySerialize::serialize(&self.cart_line_id, context)?;
-                context.write_utf8_str("title")?;
-                ShopifySerialize::serialize(&self.title, context)?;
-                context.write_utf8_str("image")?;
-                ShopifySerialize::serialize(&self.image, context)?;
-                context.write_utf8_str("price")?;
-                context.write_null()
+                write_optional_presentation(context, &self.title, &self.image)
             },
-            4,
+            1 + presentation_len(&self.title, &self.image),
         )
     }
+}
+
+// Absent title/image are omitted, as the serde derive does, so both serializers emit the same document.
+fn presentation_len(title: &Option<String>, image: &Option<Image>) -> usize {
+    title.is_some() as usize + image.is_some() as usize
+}
+
+fn write_optional_presentation(
+    context: &mut Context,
+    title: &Option<String>,
+    image: &Option<Image>,
+) -> Result<(), wasm_api::write::Error> {
+    if let Some(title) = title {
+        context.write_utf8_str("title")?;
+        ShopifySerialize::serialize(title, context)?;
+    }
+    if let Some(image) = image {
+        context.write_utf8_str("image")?;
+        ShopifySerialize::serialize(image, context)?;
+    }
+    Ok(())
 }
 
 impl ShopifySerialize for Image {
@@ -264,7 +267,7 @@ pub fn function(input: FunctionInput) -> FunctionOutput {
             "bundle_parent" => {
                 // This is a bundle parent line — expand into components
                 if let Some(op) = expand_bundle_parent(line) {
-                    operations.push(CartOperation { expand: Some(op), update: None });
+                    operations.push(CartOperation { line_expand: Some(op), line_update: None });
                 }
             }
             "bundle_component" => {
@@ -273,12 +276,11 @@ pub fn function(input: FunctionInput) -> FunctionOutput {
                 let bundle_title = attribute_value(&line.bundle_title);
                 if !bundle_title.is_empty() {
                     operations.push(CartOperation {
-                        expand: None,
-                        update: Some(UpdateOperation {
+                        line_expand: None,
+                        line_update: Some(UpdateOperation {
                             cart_line_id: line.id.clone(),
                             title: Some(bundle_title.to_string()),
                             image: None,
-                            price: None,
                         }),
                     });
                 }
@@ -325,7 +327,6 @@ fn expand_bundle_parent(line: &CartLine) -> Option<ExpandOperation> {
             Some(ExpandedItem {
                 merchandise_id: c.variant_id,
                 quantity,
-                price: None, // let Discount Function handle pricing
                 partial_bundle: false,
             })
         })
@@ -347,7 +348,6 @@ fn expand_bundle_parent(line: &CartLine) -> Option<ExpandOperation> {
     Some(ExpandOperation {
         cart_line_id: line.id.clone(),
         expanded_cart_items,
-        price: None,
         title: if bundle_title.is_empty() { None } else { Some(bundle_title.to_string()) },
         image: if image_url.is_empty() {
             None
@@ -407,7 +407,7 @@ mod tests {
         let output = function(input);
         assert_eq!(output.operations.len(), 1);
 
-        if let Some(op) = &output.operations[0].expand {
+        if let Some(op) = &output.operations[0].line_expand {
             assert_eq!(op.cart_line_id, "line-1");
             assert_eq!(op.expanded_cart_items.len(), 2);
             assert_eq!(op.expanded_cart_items[0].quantity, 2);
@@ -425,7 +425,7 @@ mod tests {
         let cart = Cart { lines: vec![line] };
         let output = function(FunctionInput { cart });
 
-        if let Some(op) = &output.operations[0].expand {
+        if let Some(op) = &output.operations[0].line_expand {
             assert_eq!(op.expanded_cart_items[0].quantity, 3); // 1 × 3 = 3
         } else {
             panic!("Expected Expand operation");
@@ -452,7 +452,7 @@ mod tests {
             .operations
             .into_iter()
             .next()
-            .and_then(|op| op.expand)
+            .and_then(|op| op.line_expand)
     }
 
     const V1: &str = r#"{"variantId":"gid://shopify/ProductVariant/1","quantity":1}"#;
@@ -516,7 +516,7 @@ mod tests {
             "bundleComponents":{"value":"[{\"variantId\":\"gid://shopify/ProductVariant/1\",\"quantity\":1}]"},
             "bundleTitle":null,"bundleImageUrl":{"value":"http://insecure/x.png"},"sellingPlanAllocation":null}]}}"#;
         let output: FunctionOutput = shopify_function::run_function_with_input(super::run, payload).unwrap();
-        let op = output.operations[0].expand.as_ref().unwrap();
+        let op = output.operations[0].line_expand.as_ref().unwrap();
         assert!(op.image.is_none());
     }
 
@@ -527,14 +527,57 @@ mod tests {
         assert!(output.operations.is_empty());
     }
 
+    /// What the Wasm module actually writes (the ShopifySerialize impls), not the serde derive.
+    fn wire(output: &FunctionOutput) -> serde_json::Value {
+        let mut context = Context::new_with_input(serde_json::Value::Null);
+        ShopifySerialize::serialize(output, &mut context).unwrap();
+        context.finalize_output_and_return().unwrap()
+    }
+
+    // cart.transform.run on 2026-07 returns CartTransformRunResult { operations: [Operation!]! }, and Operation is
+    // @oneOf { lineExpand, lineUpdate, linesMerge }; `expand`/`update` belong to the legacy CartOperation and fail
+    // with InvalidOutputError.
     #[test]
-    fn serializes_current_cart_transform_contract() {
-        let components = r#"[{"variantId":"gid://shopify/ProductVariant/v1","quantity":1}]"#;
-        let output = function(FunctionInput { cart: Cart { lines: vec![make_bundle_parent("line-1", components, 1)] } });
-        let json = serde_json::to_value(output).unwrap();
-        let operation = &json["operations"][0];
-        assert!(operation.get("type").is_none());
-        assert_eq!(operation["expand"]["cartLineId"], "line-1");
-        assert_eq!(operation["expand"]["expandedCartItems"][0]["merchandiseId"], "gid://shopify/ProductVariant/v1");
+    fn serializes_the_2026_07_cart_transform_run_contract() {
+        let payload = r#"{"cart":{"lines":[
+            {"id":"gid://shopify/CartLine/1","quantity":1,"lineType":{"value":"bundle_parent"},
+             "bundleComponents":{"value":"[{\"variantId\":\"gid://shopify/ProductVariant/1\",\"quantity\":2}]"},
+             "bundleTitle":{"value":"My Bundle"},"bundleImageUrl":{"value":"https://cdn.shopify.com/a.png"},"sellingPlanAllocation":null},
+            {"id":"gid://shopify/CartLine/2","quantity":1,"lineType":{"value":"bundle_component"},"bundleComponents":null,
+             "bundleTitle":{"value":"Build your bundle"},"bundleImageUrl":null,"sellingPlanAllocation":null}]}}"#;
+        let output: FunctionOutput = shopify_function::run_function_with_input(super::run, payload).unwrap();
+        let json = wire(&output);
+        assert_eq!(
+            json,
+            serde_json::json!({"operations": [
+                {"lineExpand": {
+                    "cartLineId": "gid://shopify/CartLine/1",
+                    "expandedCartItems": [{"merchandiseId": "gid://shopify/ProductVariant/1", "quantity": 2}],
+                    "title": "My Bundle",
+                    "image": {"url": "https://cdn.shopify.com/a.png"}
+                }},
+                {"lineUpdate": {"cartLineId": "gid://shopify/CartLine/2", "title": "Build your bundle"}}
+            ]})
+        );
+        assert_eq!(serde_json::to_value(&output).unwrap(), json, "serde derive and ShopifySerialize must agree");
+    }
+
+    #[test]
+    fn wire_omits_absent_presentation_and_stamps_partial_bundles() {
+        let components = format!(r#"[{V1},{{"variantId":"bad","quantity":1}}]"#);
+        let mut line = make_bundle_parent("line-1", &components, 1);
+        line.bundle_title = None;
+        let json = wire(&function(FunctionInput { cart: Cart { lines: vec![line] } }));
+        assert_eq!(
+            json["operations"][0],
+            serde_json::json!({"lineExpand": {
+                "cartLineId": "line-1",
+                "expandedCartItems": [{
+                    "merchandiseId": "gid://shopify/ProductVariant/1",
+                    "quantity": 1,
+                    "attributes": [{"key": "_promo_engine_bundle_partial", "value": "true"}]
+                }]
+            }})
+        );
     }
 }
