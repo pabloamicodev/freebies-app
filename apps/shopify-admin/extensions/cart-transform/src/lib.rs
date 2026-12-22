@@ -1,14 +1,10 @@
 /*!
  * Cart Transform Function — Shopify Plus only.
- * Handles bundle line expansion (lineExpand) and presentation (lineUpdate).
- *
- * Available operations on Shopify Plus:
- * - lineExpand: expand bundle parent line into component lines
- * - linesMerge: merge component lines into parent bundle presentation
- * - lineUpdate: update title/image/price of existing line (Plus + dev stores)
+ * Expands bundle parent lines into their component lines (lineExpand).
+ * Never renames a cart line: product names stay as they are.
  *
  * IMPORTANT: Lines with selling plans are REJECTED by all operations.
- * Do NOT attempt to expand/merge/update subscription lines.
+ * Do NOT attempt to expand subscription lines.
  */
 
 use serde::{Deserialize, Serialize};
@@ -73,10 +69,7 @@ pub struct FunctionOutput {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CartOperation {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub line_expand: Option<ExpandOperation>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub line_update: Option<UpdateOperation>,
+    pub line_expand: ExpandOperation,
 }
 
 #[derive(Debug, Serialize)]
@@ -122,16 +115,6 @@ impl ShopifySerialize for ItemAttribute {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct UpdateOperation {
-    pub cart_line_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub image: Option<Image>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Image {
     pub url: String,
 }
@@ -152,15 +135,8 @@ impl ShopifySerialize for CartOperation {
     fn serialize(&self, context: &mut Context) -> Result<(), wasm_api::write::Error> {
         context.write_object(
             |context| {
-                if let Some(expand) = &self.line_expand {
-                    context.write_utf8_str("lineExpand")?;
-                    ShopifySerialize::serialize(expand, context)
-                } else if let Some(update) = &self.line_update {
-                    context.write_utf8_str("lineUpdate")?;
-                    ShopifySerialize::serialize(update, context)
-                } else {
-                    unreachable!("cart operation must contain exactly one action")
-                }
+                context.write_utf8_str("lineExpand")?;
+                ShopifySerialize::serialize(&self.line_expand, context)
             },
             1,
         )
@@ -200,19 +176,6 @@ impl ShopifySerialize for ExpandedItem {
                 Ok(())
             },
             if self.partial_bundle { 3 } else { 2 },
-        )
-    }
-}
-
-impl ShopifySerialize for UpdateOperation {
-    fn serialize(&self, context: &mut Context) -> Result<(), wasm_api::write::Error> {
-        context.write_object(
-            |context| {
-                context.write_utf8_str("cartLineId")?;
-                ShopifySerialize::serialize(&self.cart_line_id, context)?;
-                write_optional_presentation(context, &self.title, &self.image)
-            },
-            1 + presentation_len(&self.title, &self.image),
         )
     }
 }
@@ -267,24 +230,10 @@ pub fn function(input: FunctionInput) -> FunctionOutput {
             "bundle_parent" => {
                 // This is a bundle parent line — expand into components
                 if let Some(op) = expand_bundle_parent(line) {
-                    operations.push(CartOperation { line_expand: Some(op), line_update: None });
+                    operations.push(CartOperation { line_expand: op });
                 }
             }
-            "bundle_component" => {
-                // Component lines are managed by the runtime — no transform needed
-                // lineUpdate for title customization (Plus only)
-                let bundle_title = attribute_value(&line.bundle_title);
-                if !bundle_title.is_empty() {
-                    operations.push(CartOperation {
-                        line_expand: None,
-                        line_update: Some(UpdateOperation {
-                            cart_line_id: line.id.clone(),
-                            title: Some(bundle_title.to_string()),
-                            image: None,
-                        }),
-                    });
-                }
-            }
+            // Other lines (components included) are left alone: the title must never rename a product
             _ => {}
         }
     }
@@ -407,14 +356,27 @@ mod tests {
         let output = function(input);
         assert_eq!(output.operations.len(), 1);
 
-        if let Some(op) = &output.operations[0].line_expand {
-            assert_eq!(op.cart_line_id, "line-1");
-            assert_eq!(op.expanded_cart_items.len(), 2);
-            assert_eq!(op.expanded_cart_items[0].quantity, 2);
-            assert_eq!(op.expanded_cart_items[1].quantity, 1);
-            assert_eq!(op.title.as_deref(), Some("My Bundle"));
-        } else {
-            panic!("Expected Expand operation");
+        let op = &output.operations[0].line_expand;
+        assert_eq!(op.cart_line_id, "line-1");
+        assert_eq!(op.expanded_cart_items.len(), 2);
+        assert_eq!(op.expanded_cart_items[0].quantity, 2);
+        assert_eq!(op.expanded_cart_items[1].quantity, 1);
+        assert_eq!(op.title.as_deref(), Some("My Bundle"));
+    }
+
+    #[test]
+    fn non_parent_lines_with_a_bundle_title_are_never_renamed() {
+        for line_type in [Some("bundle_component"), Some("other"), None] {
+            let line = CartLine {
+                id: "line-1".to_string(),
+                quantity: 1,
+                line_type: line_type.map(|t| Attribute { value: Some(t.to_string()) }),
+                bundle_components: None,
+                bundle_title: Some(Attribute { value: Some("Build your bundle".to_string()) }),
+                bundle_image_url: None,
+                selling_plan_allocation: None,
+            };
+            assert!(function(FunctionInput { cart: Cart { lines: vec![line] } }).operations.is_empty());
         }
     }
 
@@ -425,11 +387,7 @@ mod tests {
         let cart = Cart { lines: vec![line] };
         let output = function(FunctionInput { cart });
 
-        if let Some(op) = &output.operations[0].line_expand {
-            assert_eq!(op.expanded_cart_items[0].quantity, 3); // 1 × 3 = 3
-        } else {
-            panic!("Expected Expand operation");
-        }
+        assert_eq!(output.operations[0].line_expand.expanded_cart_items[0].quantity, 3); // 1 × 3 = 3
     }
 
     #[test]
@@ -452,7 +410,7 @@ mod tests {
             .operations
             .into_iter()
             .next()
-            .and_then(|op| op.line_expand)
+            .map(|op| op.line_expand)
     }
 
     const V1: &str = r#"{"variantId":"gid://shopify/ProductVariant/1","quantity":1}"#;
@@ -516,8 +474,7 @@ mod tests {
             "bundleComponents":{"value":"[{\"variantId\":\"gid://shopify/ProductVariant/1\",\"quantity\":1}]"},
             "bundleTitle":null,"bundleImageUrl":{"value":"http://insecure/x.png"},"sellingPlanAllocation":null}]}}"#;
         let output: FunctionOutput = shopify_function::run_function_with_input(super::run, payload).unwrap();
-        let op = output.operations[0].line_expand.as_ref().unwrap();
-        assert!(op.image.is_none());
+        assert!(output.operations[0].line_expand.image.is_none());
     }
 
     #[test]
@@ -536,7 +493,7 @@ mod tests {
 
     // cart.transform.run on 2026-07 returns CartTransformRunResult { operations: [Operation!]! }, and Operation is
     // @oneOf { lineExpand, lineUpdate, linesMerge }; `expand`/`update` belong to the legacy CartOperation and fail
-    // with InvalidOutputError.
+    // with InvalidOutputError. Only lineExpand is emitted: a component line with a bundle title yields no operation.
     #[test]
     fn serializes_the_2026_07_cart_transform_run_contract() {
         let payload = r#"{"cart":{"lines":[
@@ -555,8 +512,7 @@ mod tests {
                     "expandedCartItems": [{"merchandiseId": "gid://shopify/ProductVariant/1", "quantity": 2}],
                     "title": "My Bundle",
                     "image": {"url": "https://cdn.shopify.com/a.png"}
-                }},
-                {"lineUpdate": {"cartLineId": "gid://shopify/CartLine/2", "title": "Build your bundle"}}
+                }}
             ]})
         );
         assert_eq!(serde_json::to_value(&output).unwrap(), json, "serde derive and ShopifySerialize must agree");
