@@ -18,6 +18,9 @@ overrides:
   cross-spawn@>=7 <7.1.1: ^7.1.1
   ws@>=8 <8.23.0: ^8.23.0
   parse5@>=7 <8.1.1: ^8.1.1
+  valibot: 1.5.0
+  ioredis: 5.6.1
+  bullmq: 5.78.1
 
 importers:
 
